@@ -19,7 +19,6 @@ const REMOVED_ELECTRICITY_FIELDS = [
   "arrears",
   "reversalOfArrear",
   "billDate",
-  "dueDate",
   "oldReadingKwh",
   "newReadingKwh",
   "oldReadingKvah",
