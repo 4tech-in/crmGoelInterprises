@@ -4,6 +4,7 @@ import path from "path";
 import fs from "fs";
 import mongoose from "mongoose";
 import * as XLSX from "xlsx";
+import { buildFuelDateFilter } from "./fuel-date";
 
 const parseFuelDate = (value: string) => {
   // Date-only values represent a business calendar date, not an instant in a
@@ -187,23 +188,8 @@ export const getFuelEntries = async (c: Context) => {
       }
     }
 
-    if (startDate || endDate) {
-      match.fillingDate = {};
-      if (startDate) {
-        const s = new Date(startDate);
-        if (!isNaN(s.getTime())) {
-          s.setHours(0, 0, 0, 0);
-          match.fillingDate.$gte = s;
-        }
-      }
-      if (endDate) {
-        const e = new Date(endDate);
-        if (!isNaN(e.getTime())) {
-          e.setHours(23, 59, 59, 999);
-          match.fillingDate.$lte = e;
-        }
-      }
-    }
+    const fillingDateFilter = buildFuelDateFilter(startDate, endDate);
+    if (fillingDateFilter) match.fillingDate = fillingDateFilter;
 
     if (Object.keys(match).length > 0) {
       pipeline.push({ $match: match });
@@ -521,23 +507,8 @@ export const exportFuelEntries = async (c: Context) => {
       }
     }
 
-    if (startDate || endDate) {
-      match.fillingDate = {};
-      if (startDate) {
-        const s = new Date(startDate);
-        if (!isNaN(s.getTime())) {
-          s.setHours(0, 0, 0, 0);
-          match.fillingDate.$gte = s;
-        }
-      }
-      if (endDate) {
-        const e = new Date(endDate);
-        if (!isNaN(e.getTime())) {
-          e.setHours(23, 59, 59, 999);
-          match.fillingDate.$lte = e;
-        }
-      }
-    }
+    const fillingDateFilter = buildFuelDateFilter(startDate, endDate);
+    if (fillingDateFilter) match.fillingDate = fillingDateFilter;
 
     if (Object.keys(match).length > 0) {
       pipeline.push({ $match: match });
