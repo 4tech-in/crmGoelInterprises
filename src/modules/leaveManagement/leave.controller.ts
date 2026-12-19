@@ -192,43 +192,105 @@ export const getLeaves = async (c: Context) => {
 
 //  Get /leave by usetr Id
 
-// GET /leave/user?userId=xxx&year=2026&month=4
+const parseUTCDateBoundary = (dateStr: string, endOfDay: boolean): Date | null => {
+  const trimmed = dateStr.trim().split("T")[0] ?? "";
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (match) {
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return endOfDay
+        ? new Date(Date.UTC(year, month - 1, day, 23, 59, 59, 999))
+        : new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+    }
+  }
+  const parsed = new Date(dateStr);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return endOfDay
+    ? new Date(Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate(), 23, 59, 59, 999))
+    : new Date(Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate(), 0, 0, 0, 0));
+};
+
+// GET /leave/by-user?userId=xxx&year=2026&month=4&months=2 (or startDate & endDate)
 export const getLeavesByUserId = async (c: Context) => {
   try {
     const userId = c.req.query("userId");
-    const year = parseInt(c.req.query("year") || "");
-    const month = parseInt(c.req.query("month") || "");
+    const yearParam = c.req.query("year");
+    const monthParam = c.req.query("month");
+    const monthsParam = c.req.query("months");
+    const startDateQuery = c.req.query("startDate");
+    const endDateQuery = c.req.query("endDate");
 
     // ✅ validation
     if (!userId) {
       return c.json({ message: "userId is required" }, 400);
     }
 
-    if (!year || !month) {
-      return c.json({ message: "year and month are required" }, 400);
+    const filter: any = { userId };
+
+    if (startDateQuery && endDateQuery) {
+      const startDate = parseUTCDateBoundary(startDateQuery, false);
+      const endDate = parseUTCDateBoundary(endDateQuery, true);
+      if (!startDate || !endDate || startDate > endDate) {
+        return c.json({ message: "Invalid startDate or endDate" }, 400);
+      }
+      filter.fromDate = { $lte: endDate };
+      filter.toDate = { $gte: startDate };
+    } else if (yearParam && monthParam) {
+      const year = parseInt(yearParam, 10);
+      const month = parseInt(monthParam, 10);
+      const monthsCount = Math.min(Math.max(parseInt(monthsParam || "1", 10) || 1, 1), 12);
+
+      if (!year || !month || month < 1 || month > 12) {
+        return c.json({ message: "Valid year and month (1-12) are required" }, 400);
+      }
+
+      const startDate = new Date(Date.UTC(year, month - monthsCount, 1, 0, 0, 0, 0));
+      const endDate = new Date(Date.UTC(year, month, 0, 23, 59, 59, 999));
+
+      filter.fromDate = { $lte: endDate };
+      filter.toDate = { $gte: startDate };
+    } else if (yearParam) {
+      const year = parseInt(yearParam, 10);
+      if (!year) {
+        return c.json({ message: "Valid year is required" }, 400);
+      }
+      const startDate = new Date(Date.UTC(year, 0, 1, 0, 0, 0, 0));
+      const endDate = new Date(Date.UTC(year, 11, 31, 23, 59, 59, 999));
+
+      filter.fromDate = { $lte: endDate };
+      filter.toDate = { $gte: startDate };
     }
 
-    if (month < 1 || month > 12) {
-      return c.json({ message: "month must be between 1 to 12" }, 400);
-    }
-
-    // ✅ month range
-    const startDate = new Date(year, month - 1, 1);
-    const endDate = new Date(year, month, 0, 23, 59, 59, 999);
-
-    // ✅ find leaves overlapping this month
-    const leaves = await Leave.find({
-      userId,
-      fromDate: { $lte: endDate },
-      toDate: { $gte: startDate }
-    })
+    // ✅ find leaves overlapping this range
+    const leaves = await Leave.find(filter)
       .sort({ fromDate: 1 })
       .lean();
+
+    const counts = {
+      total: leaves.length,
+      Pending: 0,
+      Approved: 0,
+      Rejected: 0,
+      totalDays: 0,
+    };
+
+    leaves.forEach((leave: any) => {
+      if (leave.status === "Pending") counts.Pending++;
+      else if (leave.status === "Approved") counts.Approved++;
+      else if (leave.status === "Rejected") counts.Rejected++;
+      if (leave.status !== "Rejected") {
+        counts.totalDays += Number(leave.totalDays || 0);
+      }
+    });
 
     return c.json(
       {
         success: true,
-        data: leaves
+        data: leaves,
+        total: leaves.length,
+        counts,
       },
       200
     );

@@ -889,6 +889,36 @@ console.log("above fully working controller with roster not hours logic");
 //   }
 // };
 
+const toUTCDateKey = (date: Date) =>
+  `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}-${String(date.getUTCDate()).padStart(2, "0")}`;
+
+const parseDateOnlyUTC = (dateStr?: string): Date | null => {
+  if (!dateStr) return null;
+  const trimmed = dateStr.trim().split("T")[0] ?? "";
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (match) {
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0));
+    }
+  }
+  const parsed = new Date(dateStr);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return new Date(
+    Date.UTC(
+      parsed.getUTCFullYear(),
+      parsed.getUTCMonth(),
+      parsed.getUTCDate(),
+      0,
+      0,
+      0,
+      0,
+    ),
+  );
+};
+
 export const getAttendances = async (c: Context) => {
   try {
     const {
@@ -899,6 +929,9 @@ export const getAttendances = async (c: Context) => {
       search,
       month,
       year,
+      months,
+      startDate: startDateQuery,
+      endDate: endDateQuery,
     } = c.req.query();
     const pageNum = parseInt(page as string, 10);
     const limitNum = parseInt(limit as string, 10);
@@ -908,16 +941,74 @@ export const getAttendances = async (c: Context) => {
     if (status) filter.status = status;
     if (userId) filter.userId = new Types.ObjectId(userId as string);
 
-    // ===== USER SPECIFIC MONTHLY ATTENDANCE =====
-    if (userId && month && year) {
-      const yearNum = parseInt(year as string, 10);
-      const monthNum = parseInt(month as string, 10);
-      if (!isNaN(yearNum) && !isNaN(monthNum)) {
-        const startDate = new Date(yearNum, monthNum - 1, 1);
-        const endDate = new Date(yearNum, monthNum, 0, 23, 59, 59, 999);
-        filter.date = { $gte: startDate, $lte: endDate };
+    // ===== USER SPECIFIC MONTHLY / MULTI-MONTH / RANGE ATTENDANCE =====
+    const parsedStartQuery = parseDateOnlyUTC(startDateQuery);
+    const parsedEndQuery = parseDateOnlyUTC(endDateQuery);
+    const hasExplicitRange = Boolean(parsedStartQuery && parsedEndQuery);
+    const hasMonthYear = Boolean(month && year);
 
-        const rawData = await Attendance.find(filter)
+    if (userId && (hasExplicitRange || hasMonthYear)) {
+      let rangeStart: Date | null = null;
+      let rangeEnd: Date | null = null;
+      let monthCount = 1;
+
+      if (hasExplicitRange && parsedStartQuery && parsedEndQuery) {
+        rangeStart = parsedStartQuery;
+        rangeEnd = new Date(
+          Date.UTC(
+            parsedEndQuery.getUTCFullYear(),
+            parsedEndQuery.getUTCMonth(),
+            parsedEndQuery.getUTCDate(),
+            23,
+            59,
+            59,
+            999,
+          ),
+        );
+        monthCount = Math.max(
+          1,
+          (rangeEnd.getUTCFullYear() - rangeStart.getUTCFullYear()) * 12 +
+            (rangeEnd.getUTCMonth() - rangeStart.getUTCMonth()) +
+            1,
+        );
+      } else {
+        const yearNum = parseInt(year as string, 10);
+        const monthNum = parseInt(month as string, 10);
+        monthCount = Math.min(
+          Math.max(parseInt((months as string) || "1", 10) || 1, 1),
+          12,
+        );
+
+        if (!isNaN(yearNum) && !isNaN(monthNum)) {
+          rangeStart = new Date(
+            Date.UTC(yearNum, monthNum - monthCount, 1, 0, 0, 0, 0),
+          );
+          rangeEnd = new Date(
+            Date.UTC(yearNum, monthNum, 0, 23, 59, 59, 999),
+          );
+        }
+      }
+
+      if (rangeStart && rangeEnd && rangeStart <= rangeEnd) {
+        // Clamp safety max 370 days
+        const diffDays = Math.ceil(
+          (rangeEnd.getTime() - rangeStart.getTime()) / (1000 * 60 * 60 * 24),
+        );
+        if (diffDays > 370) {
+          return c.json(
+            { message: "Date range cannot exceed 370 days" },
+            400,
+          );
+        }
+
+        // Include small buffer for records saved with local midnight offset, then map cleanly
+        const queryStart = new Date(rangeStart.getTime() - 6 * 60 * 60 * 1000);
+        const attendanceFilter: any = {
+          userId: filter.userId,
+          date: { $gte: queryStart, $lte: rangeEnd },
+        };
+
+        const rawData = await Attendance.find(attendanceFilter)
           .populate({
             path: "userId",
             select: "name email companyId otherName uniqueId",
@@ -926,105 +1017,175 @@ export const getAttendances = async (c: Context) => {
               select: "name",
             },
           })
-          .sort({ date: 1 });
+          .sort({ date: 1 })
+          .lean();
+
+        const rangeStartKey = toUTCDateKey(rangeStart);
+        const rangeEndKey = toUTCDateKey(rangeEnd);
 
         const existingDateMap = new Map<string, any>();
-        rawData.forEach((item) => {
+        rawData.forEach((item: any) => {
           const dt = new Date(item.date);
-          const y = dt.getUTCFullYear();
-          const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
-          const d = String(dt.getUTCDate()).padStart(2, "0");
-          existingDateMap.set(`${y}-${m}-${d}`, item);
+          // Handle both UTC midnight (YYYY-MM-DDT00:00:00Z) and IST midnight (T18:30:00Z)
+          const adjusted =
+            dt.getUTCHours() >= 18
+              ? new Date(dt.getTime() + 6 * 60 * 60 * 1000)
+              : dt;
+          const key = toUTCDateKey(adjusted);
+          if (key >= rangeStartKey && key <= rangeEndKey) {
+            existingDateMap.set(key, item);
+          }
         });
 
         const leaves = await Leave.find({
           userId: filter.userId,
-          status: "Approved",
-          fromDate: { $lte: endDate },
-          toDate: { $gte: startDate },
-        });
+          fromDate: { $lte: rangeEnd },
+          toDate: { $gte: rangeStart },
+        })
+          .sort({ fromDate: 1 })
+          .lean();
 
-        const leaveDateSet = new Set<string>();
-        leaves.forEach((l) => {
-          const startL = new Date(
-            Math.max(new Date(l.fromDate).getTime(), startDate.getTime())
+        const approvedLeaveMap = new Map<string, any>();
+        const pendingLeaveMap = new Map<string, any>();
+        const oneDayMs = 24 * 60 * 60 * 1000;
+
+        leaves.forEach((l: any) => {
+          if (l.status === "Rejected") return;
+          const from = new Date(l.fromDate);
+          const to = new Date(l.toDate);
+          const fromUtcMs = Math.max(
+            Date.UTC(
+              from.getUTCFullYear(),
+              from.getUTCMonth(),
+              from.getUTCDate(),
+            ),
+            rangeStart!.getTime(),
           );
-          const endL = new Date(
-            Math.min(new Date(l.toDate).getTime(), endDate.getTime())
+          const toUtcMs = Math.min(
+            Date.UTC(to.getUTCFullYear(), to.getUTCMonth(), to.getUTCDate()),
+            Date.UTC(
+              rangeEnd!.getUTCFullYear(),
+              rangeEnd!.getUTCMonth(),
+              rangeEnd!.getUTCDate(),
+            ),
           );
-          for (
-            let cur = new Date(startL);
-            cur <= endL;
-            cur.setDate(cur.getDate() + 1)
-          ) {
-            const y = cur.getFullYear();
-            const m = String(cur.getMonth() + 1).padStart(2, "0");
-            const d = String(cur.getDate()).padStart(2, "0");
-            leaveDateSet.add(`${y}-${m}-${d}`);
+
+          for (let ms = fromUtcMs; ms <= toUtcMs; ms += oneDayMs) {
+            const key = toUTCDateKey(new Date(ms));
+            if (l.status === "Approved") {
+              approvedLeaveMap.set(key, l);
+            } else if (l.status === "Pending" && !approvedLeaveMap.has(key)) {
+              pendingLeaveMap.set(key, l);
+            }
           }
         });
 
-        const holidayDateKeys = await getHolidayDateKeys(startDate, endDate);
+        const holidayDateKeys = await getHolidayDateKeys(rangeStart, rangeEnd);
 
         const userObj =
           rawData.length > 0 && rawData[0]
             ? rawData[0].userId
             : await User.findById(userId)
                 .select("name email companyId otherName uniqueId")
-                .populate("companyId", "name");
+                .populate("companyId", "name")
+                .lean();
 
-        const daysInMonth = new Date(yearNum, monthNum, 0).getDate();
         const now = new Date();
-        const isPastMonth =
-          yearNum < now.getFullYear() ||
-          (yearNum === now.getFullYear() && monthNum < now.getMonth() + 1);
-        const isCurrentMonth =
-          yearNum === now.getFullYear() && monthNum === now.getMonth() + 1;
+        const todayUtcEndMs = Date.UTC(
+          now.getFullYear(),
+          now.getMonth(),
+          now.getDate(),
+          23,
+          59,
+          59,
+          999,
+        );
 
-        const maxDay = isPastMonth
-          ? daysInMonth
-          : isCurrentMonth
-          ? now.getDate()
-          : 0;
+        const startDayMs = Date.UTC(
+          rangeStart.getUTCFullYear(),
+          rangeStart.getUTCMonth(),
+          rangeStart.getUTCDate(),
+        );
+        const endDayMs = Date.UTC(
+          rangeEnd.getUTCFullYear(),
+          rangeEnd.getUTCMonth(),
+          rangeEnd.getUTCDate(),
+        );
 
         const allRecords: any[] = [];
-        for (let d = 1; d <= maxDay; d++) {
-          const dateStr = `${yearNum}-${String(monthNum).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
-          const dateValue = new Date(yearNum, monthNum - 1, d, 12, 0, 0, 0);
-          const isHoliday = isHolidayDate(dateValue, holidayDateKeys);
-          if (existingDateMap.has(dateStr)) {
-            // A saved attendance record always takes priority over calendar fallback.
-            allRecords.push(existingDateMap.get(dateStr));
-          } else if (isHoliday) {
-            const dt = new Date(Date.UTC(yearNum, monthNum - 1, d, 0, 0, 0, 0));
+        for (let ms = startDayMs; ms <= endDayMs; ms += oneDayMs) {
+          const curUtc = new Date(ms);
+          const dateStr = toUTCDateKey(curUtc);
+          const localNoon = new Date(
+            curUtc.getUTCFullYear(),
+            curUtc.getUTCMonth(),
+            curUtc.getUTCDate(),
+            12,
+            0,
+            0,
+            0,
+          );
+          const isHoliday = isHolidayDate(localNoon, holidayDateKeys);
+          const isPastOrToday = ms <= todayUtcEndMs;
+          const existingAtt = existingDateMap.get(dateStr);
+          const approvedLeave = approvedLeaveMap.get(dateStr);
+          const pendingLeave = pendingLeaveMap.get(dateStr);
+          const activeLeave = approvedLeave || pendingLeave;
+
+          const hasRealAttendance =
+            existingAtt &&
+            (Boolean(existingAtt.punchIn) ||
+              Boolean(existingAtt.punchOut) ||
+              existingAtt.status !== "Absent");
+
+          if (hasRealAttendance) {
             allRecords.push({
-              _id: `holiday_${userId}_${dateStr}`,
-              userId: userObj,
-              date: dt,
-              status: "Holiday",
-              punchIn: null,
-              punchOut: null,
-              totalWorkedMinutes: 0,
-              overtimeHours: 0,
+              ...existingAtt,
+              leave: activeLeave || null,
             });
-          } else if (leaveDateSet.has(dateStr)) {
-            const dt = new Date(Date.UTC(yearNum, monthNum - 1, d, 0, 0, 0, 0));
+          } else if (approvedLeave) {
             allRecords.push({
               _id: `leave_${userId}_${dateStr}`,
               userId: userObj,
-              date: dt,
+              date: curUtc,
               status: "On Leave",
               punchIn: null,
               punchOut: null,
               totalWorkedMinutes: 0,
               overtimeHours: 0,
+              leave: approvedLeave,
             });
-          } else {
-            const dt = new Date(Date.UTC(yearNum, monthNum - 1, d, 0, 0, 0, 0));
+          } else if (isHoliday && isPastOrToday) {
+            allRecords.push({
+              _id: `holiday_${userId}_${dateStr}`,
+              userId: userObj,
+              date: curUtc,
+              status: "Holiday",
+              punchIn: null,
+              punchOut: null,
+              totalWorkedMinutes: 0,
+              overtimeHours: 0,
+              leave: pendingLeave || null,
+            });
+          } else if (pendingLeave) {
+            allRecords.push({
+              _id: `leave_pending_${userId}_${dateStr}`,
+              userId: userObj,
+              date: curUtc,
+              status: "On Leave",
+              punchIn: null,
+              punchOut: null,
+              totalWorkedMinutes: 0,
+              overtimeHours: 0,
+              leave: pendingLeave,
+            });
+          } else if (existingAtt) {
+            allRecords.push(existingAtt);
+          } else if (isPastOrToday) {
             allRecords.push({
               _id: `absent_${userId}_${dateStr}`,
               userId: userObj,
-              date: dt,
+              date: curUtc,
               status: "Absent",
               punchIn: null,
               punchOut: null,
@@ -1035,8 +1196,38 @@ export const getAttendances = async (c: Context) => {
         }
 
         allRecords.sort(
-          (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
+          (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime(),
         );
+
+        const summary = {
+          present: 0,
+          absent: 0,
+          late: 0,
+          halfDay: 0,
+          onLeave: 0,
+          holiday: 0,
+          weeklyOff: 0,
+          totalWorkedMinutes: 0,
+          overtimeHours: 0,
+          approvedLeaveDays: 0,
+          pendingLeaveDays: 0,
+        };
+
+        allRecords.forEach((rec) => {
+          if (rec.status === "Present") summary.present++;
+          else if (rec.status === "Absent") summary.absent++;
+          else if (rec.status === "Late") summary.late++;
+          else if (rec.status === "Half-Day") summary.halfDay++;
+          else if (rec.status === "On Leave") {
+            summary.onLeave++;
+            if (rec.leave?.status === "Pending") summary.pendingLeaveDays++;
+            else summary.approvedLeaveDays++;
+          } else if (rec.status === "Holiday") summary.holiday++;
+          else if (rec.status === "WeeklyOff") summary.weeklyOff++;
+
+          summary.totalWorkedMinutes += rec.totalWorkedMinutes || 0;
+          summary.overtimeHours += rec.overtimeHours || 0;
+        });
 
         let finalData = allRecords;
         if (status) {
@@ -1046,16 +1237,38 @@ export const getAttendances = async (c: Context) => {
         return c.json(
           {
             data: finalData,
+            leaves,
+            summary,
+            range: {
+              startDate: rangeStartKey,
+              endDate: rangeEndKey,
+              months: monthCount,
+            },
             total: finalData.length,
             page: pageNum,
             limit: limitNum,
           },
-          200
+          200,
         );
       }
     }
 
-    if (month && year) {
+    if (parsedStartQuery && parsedEndQuery) {
+      filter.date = {
+        $gte: parsedStartQuery,
+        $lte: new Date(
+          Date.UTC(
+            parsedEndQuery.getUTCFullYear(),
+            parsedEndQuery.getUTCMonth(),
+            parsedEndQuery.getUTCDate(),
+            23,
+            59,
+            59,
+            999,
+          ),
+        ),
+      };
+    } else if (month && year) {
       const yearNum = parseInt(year as string, 10);
       const monthNum = parseInt(month as string, 10);
       if (!isNaN(yearNum) && !isNaN(monthNum)) {
