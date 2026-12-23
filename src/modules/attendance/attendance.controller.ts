@@ -889,6 +889,24 @@ console.log("above fully working controller with roster not hours logic");
 //   }
 // };
 
+const normalizeUserAttendanceStatus = (att: {
+  status?: string;
+  punchIn?: unknown;
+  punchOut?: unknown;
+}) => {
+  const lower = String(att.status || "").trim().toLowerCase();
+  if (lower === "present") return "Present";
+  if (lower === "absent") return "Absent";
+  if (lower === "late") return "Late";
+  if (lower === "half-day" || lower === "half day" || lower === "halfday") return "Half-Day";
+  if (lower === "on leave" || lower === "onleave" || lower === "leave") return "On Leave";
+  if (lower === "weeklyoff" || lower === "weekly off" || lower === "week off" || lower === "weekly_off") return "WeeklyOff";
+  if (lower === "holiday") return "Holiday";
+  if (att.punchIn && att.punchOut) return "Present";
+  if (att.punchIn) return "Half-Day";
+  return "Absent";
+};
+
 const toUTCDateKey = (date: Date) =>
   `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}-${String(date.getUTCDate()).padStart(2, "0")}`;
 
@@ -953,12 +971,16 @@ export const getAttendances = async (c: Context) => {
       let monthCount = 1;
 
       if (hasExplicitRange && parsedStartQuery && parsedEndQuery) {
-        rangeStart = parsedStartQuery;
+        const orderedStart =
+          parsedStartQuery <= parsedEndQuery ? parsedStartQuery : parsedEndQuery;
+        const orderedEnd =
+          parsedStartQuery <= parsedEndQuery ? parsedEndQuery : parsedStartQuery;
+        rangeStart = orderedStart;
         rangeEnd = new Date(
           Date.UTC(
-            parsedEndQuery.getUTCFullYear(),
-            parsedEndQuery.getUTCMonth(),
-            parsedEndQuery.getUTCDate(),
+            orderedEnd.getUTCFullYear(),
+            orderedEnd.getUTCMonth(),
+            orderedEnd.getUTCDate(),
             23,
             59,
             59,
@@ -1033,17 +1055,19 @@ export const getAttendances = async (c: Context) => {
               : dt;
           const key = toUTCDateKey(adjusted);
           if (key >= rangeStartKey && key <= rangeEndKey) {
+            const normalizedStatus = normalizeUserAttendanceStatus(item);
+            const normalizedItem = { ...item, status: normalizedStatus };
             const prev = existingDateMap.get(key);
             if (!prev) {
-              existingDateMap.set(key, item);
+              existingDateMap.set(key, normalizedItem);
               return;
             }
             const itemHasActivity =
-              Boolean(item.punchIn) || Boolean(item.punchOut) || item.status !== "Absent";
+              Boolean(normalizedItem.punchIn) || Boolean(normalizedItem.punchOut) || normalizedStatus !== "Absent";
             const prevHasActivity =
               Boolean(prev.punchIn) || Boolean(prev.punchOut) || prev.status !== "Absent";
             if (itemHasActivity && !prevHasActivity) {
-              existingDateMap.set(key, item);
+              existingDateMap.set(key, normalizedItem);
             }
           }
         });
@@ -1101,6 +1125,19 @@ export const getAttendances = async (c: Context) => {
                 .populate("companyId", "name")
                 .lean();
 
+        // Days before joining are not Absent/Holiday/Leave: the employee wasn't employed yet
+        const joiningUser: any = await User.findById(userId).select("doj").lean();
+        let joiningKey: string | null = null;
+        if (joiningUser?.doj) {
+          const doj = new Date(joiningUser.doj);
+          // Handle both UTC midnight and IST midnight (T18:30:00Z), same as attendance dates
+          joiningKey = toUTCDateKey(
+            doj.getUTCHours() >= 18
+              ? new Date(doj.getTime() + 6 * 60 * 60 * 1000)
+              : doj,
+          );
+        }
+
         const istNow = new Date(Date.now() + 330 * 60 * 1000);
         const todayUtcEndMs = Date.UTC(
           istNow.getUTCFullYear(),
@@ -1148,6 +1185,16 @@ export const getAttendances = async (c: Context) => {
             (Boolean(existingAtt.punchIn) ||
               Boolean(existingAtt.punchOut) ||
               existingAtt.status !== "Absent");
+
+          // Before joining, keep a day only if work was actually recorded on it
+          if (joiningKey && dateStr < joiningKey) {
+            const hasWork =
+              existingAtt &&
+              (Boolean(existingAtt.punchIn) ||
+                Boolean(existingAtt.punchOut) ||
+                ["Present", "Late", "Half-Day"].includes(existingAtt.status));
+            if (!hasWork) continue;
+          }
 
           if (hasRealAttendance) {
             allRecords.push({

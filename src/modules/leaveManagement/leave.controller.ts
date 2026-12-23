@@ -230,11 +230,39 @@ export const getLeavesByUserId = async (c: Context) => {
     const filter: any = { userId };
 
     if (startDateQuery && endDateQuery) {
-      const startDate = parseUTCDateBoundary(startDateQuery, false);
-      const endDate = parseUTCDateBoundary(endDateQuery, true);
-      if (!startDate || !endDate || startDate > endDate) {
+      const parsedStart = parseUTCDateBoundary(startDateQuery, false);
+      const parsedEnd = parseUTCDateBoundary(endDateQuery, true);
+      if (!parsedStart || !parsedEnd) {
         return c.json({ message: "Invalid startDate or endDate" }, 400);
       }
+      const startDate =
+        parsedStart <= parsedEnd
+          ? parsedStart
+          : new Date(
+              Date.UTC(
+                parsedEnd.getUTCFullYear(),
+                parsedEnd.getUTCMonth(),
+                parsedEnd.getUTCDate(),
+                0,
+                0,
+                0,
+                0,
+              ),
+            );
+      const endDate =
+        parsedStart <= parsedEnd
+          ? parsedEnd
+          : new Date(
+              Date.UTC(
+                parsedStart.getUTCFullYear(),
+                parsedStart.getUTCMonth(),
+                parsedStart.getUTCDate(),
+                23,
+                59,
+                59,
+                999,
+              ),
+            );
       filter.fromDate = { $lte: endDate };
       filter.toDate = { $gte: startDate };
     } else if (yearParam && monthParam) {
