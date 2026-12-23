@@ -11,13 +11,49 @@ import Company from "../company/company.model";
 import { calculateSundayPayments } from "./sundayPaymentPolicy";
 
 
+// payrollPolicyId in a salary request: missing = leave as is, null/"" = remove, id = assign.
+// The policy lives on the User, so enrolment and salary always show the same one.
+const resolvePolicyUpdate = async (
+  value: unknown,
+): Promise<{ error?: string; update?: Record<string, any> }> => {
+  if (value === undefined) return {};
+  if (value === null || value === "") return { update: { $unset: { payrollPolicyId: 1 } } };
+  if (typeof value !== "string" || !mongoose.Types.ObjectId.isValid(value)) {
+    return { error: "Invalid payroll policy" };
+  }
+  const policy = await PayrollPolicy.findById(value).select("_id");
+  if (!policy) return { error: "Payroll policy not found" };
+  return { update: { $set: { payrollPolicyId: policy._id } } };
+};
+
 //  add employee salary
 export const addEmployeeSalary = async (c: Context) => {
   try {
     const body = await c.req.json();
-    const { userId, userIds, hourly, monthly, daily, hourlyRate, monthlySalary, dailyRate } = body;
+    const { userId, userIds, hourly, monthly, daily, hourlyRate, monthlySalary, dailyRate, payrollPolicyId, allEmployeesOfCompanyId } = body;
 
-    const targetUserIds: string[] = Array.isArray(userIds)
+    // Whole company: look employees up here so none are missed by the paginated dropdown
+    let companyUserIds: string[] | null = null;
+    if (allEmployeesOfCompanyId !== undefined) {
+      if (
+        typeof allEmployeesOfCompanyId !== "string" ||
+        !mongoose.Types.ObjectId.isValid(allEmployeesOfCompanyId)
+      ) {
+        return c.json({ message: "Invalid company" }, 400);
+      }
+      const companyUsers = await User.find({
+        companyId: new mongoose.Types.ObjectId(allEmployeesOfCompanyId),
+        role: { $ne: "admin" },
+      } as any).select("_id");
+      if (companyUsers.length === 0) {
+        return c.json({ message: "This company has no employees" }, 400);
+      }
+      companyUserIds = companyUsers.map((u) => u._id.toString());
+    }
+
+    const targetUserIds: string[] = companyUserIds
+      ? companyUserIds
+      : Array.isArray(userIds)
       ? userIds
       : Array.isArray(userId)
         ? userId
@@ -34,13 +70,17 @@ export const addEmployeeSalary = async (c: Context) => {
     if (validIds.length === 0)
       return c.json({ message: "No valid employee IDs provided" }, 400);
 
+    const policyChange = await resolvePolicyUpdate(payrollPolicyId);
+    if (policyChange.error) return c.json({ message: policyChange.error }, 400);
+
+    // null (not undefined) so the old rate is cleared when the salary type changes
     const salaryData = {
       hourly: !!hourly,
       monthly: !!monthly,
       daily: !!daily,
-      hourlyRate: hourly ? hourlyRate : undefined,
-      monthlySalary: monthly ? monthlySalary : undefined,
-      dailyRate: daily ? dailyRate : undefined,
+      hourlyRate: hourly ? hourlyRate : null,
+      monthlySalary: monthly ? monthlySalary : null,
+      dailyRate: daily ? dailyRate : null,
     };
 
     // Upsert salary for all target employees so existing records are updated and new ones created
@@ -53,6 +93,10 @@ export const addEmployeeSalary = async (c: Context) => {
         );
       })
     );
+
+    if (policyChange.update) {
+      await User.updateMany({ _id: { $in: validIds } }, policyChange.update);
+    }
 
     return c.json(
       {
@@ -145,8 +189,12 @@ export const getEmployeeSalaries = async (c: Context) => {
     const data = await EmployeeSalary.find(filter)
       .populate({
         path: "userId",
-        select: "name email otherName department uniqueId employeeObjId",
-        populate: { path: "employeeObjId", select: "employeeId prefix" },
+        select: "name email otherName department uniqueId employeeObjId companyId payrollPolicyId",
+        populate: [
+          { path: "employeeObjId", select: "employeeId prefix" },
+          { path: "companyId", select: "name" },
+          { path: "payrollPolicyId", select: "name" },
+        ],
       })
       .sort({ createdAt: -1 })
       .skip(skip)
@@ -194,6 +242,7 @@ export const updateEmployeeSalary = async (c: Context) => {
       hourlyRate,
       monthlySalary,
       dailyRate,
+      payrollPolicyId,
     } = body;
 
     // ===== VALIDATION =====
@@ -212,14 +261,18 @@ export const updateEmployeeSalary = async (c: Context) => {
       );
     }
 
+    const policyChange = await resolvePolicyUpdate(payrollPolicyId);
+    if (policyChange.error) return c.json({ message: policyChange.error }, 400);
+
     // ===== UPDATE DATA =====
-    const updateData = {
+    // null (not undefined) so the old rate is cleared when the salary type changes
+    const updateData: any = {
       hourly: !!hourly,
       monthly: !!monthly,
       daily: !!daily,
-      hourlyRate: hourlyRate ?? undefined,
-      monthlySalary: monthlySalary ?? undefined,
-      dailyRate: dailyRate ?? undefined,
+      hourlyRate: hourly ? hourlyRate : null,
+      monthlySalary: monthly ? monthlySalary : null,
+      dailyRate: daily ? dailyRate : null,
     };
 
     const salary = await EmployeeSalary.findOneAndUpdate(
@@ -233,6 +286,10 @@ export const updateEmployeeSalary = async (c: Context) => {
         setDefaultsOnInsert: true,
       }
     );
+
+    if (policyChange.update) {
+      await User.updateOne({ _id: userId }, policyChange.update);
+    }
 
     return c.json(
       {
@@ -691,15 +748,15 @@ const computePayrollDetails = ({
 
     // Payroll Policy breakdown
     const policy = payrollPolicy?.heads || {};
-    const basicPct = policy.basic || 0;
+    const basicAmount = policy.basic || 0; // fixed ₹ per month, as entered in the policy form
     const hraPct = policy.hra || 0;
     const conveyancePct = policy.conveyance || 0;
-    const hasAllowanceConfig = basicPct + hraPct + conveyancePct > 0;
+    const hasAllowanceConfig = basicAmount + hraPct + conveyancePct > 0;
 
     let allowances: Record<string, number> = {};
     if (hasAllowanceConfig) {
       allowances = {
-        basic: (basicPct / 100) * grossPay,
+        basic: Math.min(basicAmount * workedRatio, grossPay),
         hra: (hraPct / 100) * grossPay,
         conveyance: (conveyancePct / 100) * grossPay,
       };

@@ -27,6 +27,7 @@ export const createPayrollPolicy = async (c: Context) => {
 
     // ✅ Allowed heads (control kya save ho sakta hai DB me)
     const allowedHeads = [
+      "basic",
       "hra",
       "conveyance",
       "esiEmployee",
@@ -35,6 +36,7 @@ export const createPayrollPolicy = async (c: Context) => {
       "pfEmployer",
       "lwfEmployee",
       "lwfEmployer",
+      "overtimeHourlyRate",
     ];
 
     // ✅ Validate & format heads
@@ -158,6 +160,7 @@ export const updatePayrollPolicy = async (c: Context) => {
 
     // ✅ Allowed heads
     const allowedHeads = [
+      "basic",
       "hra",
       "conveyance",
       "esiEmployee",
@@ -166,6 +169,7 @@ export const updatePayrollPolicy = async (c: Context) => {
       "pfEmployer",
       "lwfEmployee",
       "lwfEmployer",
+      "overtimeHourlyRate",
     ];
 
     // ✅ Update heads (ONLY NUMBER %)
