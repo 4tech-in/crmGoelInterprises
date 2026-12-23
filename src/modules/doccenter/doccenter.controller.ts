@@ -1,5 +1,6 @@
 import type { Context } from "hono";
 import DocCenter from "./doccenter.model";
+import { upsertSavedBillAccount } from "./savedBillAccount.controller";
 import path from "path";
 import fs from "fs";
 
@@ -138,6 +139,13 @@ export const uploadDocument = async (c: Context) => {
     });
 
     await newDoc.save();
+
+    if (["electricity", "water"].includes(String(documentType || "").toLowerCase())) {
+      await upsertSavedBillAccount(
+        newDoc.metadata?.accountName ? String(newDoc.metadata.accountName) : undefined,
+        newDoc.metadata?.accountNumber ? String(newDoc.metadata.accountNumber) : undefined,
+      );
+    }
 
     return c.json({
       message: "Document uploaded successfully",
@@ -284,6 +292,14 @@ export const patchDocument = async (c: Context) => {
       mongoUpdate,
       { returnDocument: 'after', runValidators: true }
     );
+
+    const docType = String(updatedDoc?.documentType || existingDoc.documentType || "").toLowerCase();
+    if (["electricity", "water"].includes(docType) && updatedDoc?.metadata) {
+      await upsertSavedBillAccount(
+        updatedDoc.metadata.accountName ? String(updatedDoc.metadata.accountName) : undefined,
+        updatedDoc.metadata.accountNumber ? String(updatedDoc.metadata.accountNumber) : undefined,
+      );
+    }
 
     return c.json({
       message: "Document updated successfully",

@@ -1033,7 +1033,18 @@ export const getAttendances = async (c: Context) => {
               : dt;
           const key = toUTCDateKey(adjusted);
           if (key >= rangeStartKey && key <= rangeEndKey) {
-            existingDateMap.set(key, item);
+            const prev = existingDateMap.get(key);
+            if (!prev) {
+              existingDateMap.set(key, item);
+              return;
+            }
+            const itemHasActivity =
+              Boolean(item.punchIn) || Boolean(item.punchOut) || item.status !== "Absent";
+            const prevHasActivity =
+              Boolean(prev.punchIn) || Boolean(prev.punchOut) || prev.status !== "Absent";
+            if (itemHasActivity && !prevHasActivity) {
+              existingDateMap.set(key, item);
+            }
           }
         });
 
@@ -1090,11 +1101,11 @@ export const getAttendances = async (c: Context) => {
                 .populate("companyId", "name")
                 .lean();
 
-        const now = new Date();
+        const istNow = new Date(Date.now() + 330 * 60 * 1000);
         const todayUtcEndMs = Date.UTC(
-          now.getFullYear(),
-          now.getMonth(),
-          now.getDate(),
+          istNow.getUTCFullYear(),
+          istNow.getUTCMonth(),
+          istNow.getUTCDate(),
           23,
           59,
           59,
